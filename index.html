@@ -147,6 +147,13 @@
         .glow-pulse { animation: neonPulse 1.4s ease-in-out infinite; }
         .reto-input { min-height: 44px; }
 
+        /* Barra flotante interactiva al pasar el mouse sobre el gráfico */
+        .geo-stage { touch-action: none; }
+        .geo-hud { opacity: 0; pointer-events: none; transition: opacity 0.22s ease, transform 0.22s ease; transform: translateY(4px); }
+        .geo-stage:hover .geo-hud, .geo-stage:focus-within .geo-hud, .geo-stage.hud-active .geo-hud { opacity: 1; pointer-events: auto; transform: translateY(0); }
+        @media (hover: none) { .geo-hud { opacity: 0.96; pointer-events: auto; transform: translateY(0); } }
+        .hud-btn { min-height: 32px !important; min-width: 32px !important; }
+
         @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
             .animate-floatUp, .blob, .animate-confettiExplosion { display: none !important; }
@@ -908,24 +915,173 @@
             return [t, play, stop];
         };
 
-        const GeoBox = ({ w, h, children, label }) => (
-            <div className="viz-box relative" style={{ '--ar': `${w} / ${h}` }}>
-                <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="xMidYMid meet" className="absolute inset-0 w-full h-full" role="img" aria-label={label}>
-                    <defs>
-                        <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="5" result="b" /><feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
-                        <filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2" result="b" /><feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
-                        <radialGradient id="gMag" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#ff9be0" /><stop offset="55%" stopColor="#ff3df2" /><stop offset="100%" stopColor="#ff2e93" /></radialGradient>
-                        <radialGradient id="gCyan" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#e0fbff" /><stop offset="100%" stopColor="#7de3ff" /></radialGradient>
-                        <radialGradient id="gLime" cx="40%" cy="40%" r="75%"><stop offset="0%" stopColor="#f4ffd0" /><stop offset="100%" stopColor="#c6ff00" /></radialGradient>
-                        <radialGradient id="gYel" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#fff8cc" /><stop offset="100%" stopColor="#ffd84d" /></radialGradient>
-                        <radialGradient id="gVio" cx="30%" cy="70%" r="80%"><stop offset="0%" stopColor="#efe6ff" /><stop offset="100%" stopColor="#c4a7ff" /></radialGradient>
-                        <radialGradient id="gEm" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#d1fae5" /><stop offset="100%" stopColor="#5eead4" /></radialGradient>
-                    </defs>
-                    <rect x="2" y="2" width={w - 4} height={h - 4} rx="22" fill="#fbf7ff" stroke="#ede9fe" strokeWidth="3" />
-                    {children}
-                </svg>
-            </div>
-        );
+        // =========================================================================
+        // 7b. MOTOR 3D ORBITAL EN SVG (Z-SORTING + SOMBREADO DINÁMICO)
+        // =========================================================================
+        const rot3D = ([x, y, z], yawDeg, pitchDeg) => {
+            const yR = yawDeg * DEG, pR = pitchDeg * DEG;
+            const cy = Math.cos(yR), sy = Math.sin(yR);
+            const x1 = x * cy - z * sy;
+            const z1 = x * sy + z * cy;
+            const cp = Math.cos(pR), sp = Math.sin(pR);
+            const y2 = y * cp - z1 * sp;
+            const z2 = y * sp + z1 * cp;
+            return [x1, y2, z2];
+        };
+        const makeProj3D = (cx, cy, scale, yaw, pitch) => (p3) => {
+            const [x, y, z] = rot3D(p3, yaw, pitch);
+            return [cx + x * scale, cy - y * scale, z];
+        };
+        const shadeHex = (hex, factor) => {
+            const c = hex.replace('#', '');
+            const r = Math.min(255, Math.max(0, Math.round(parseInt(c.slice(0, 2), 16) * factor)));
+            const g = Math.min(255, Math.max(0, Math.round(parseInt(c.slice(2, 4), 16) * factor)));
+            const b = Math.min(255, Math.max(0, Math.round(parseInt(c.slice(4, 6), 16) * factor)));
+            return `rgb(${r},${g},${b})`;
+        };
+        const faceShade = (pts3, baseHex) => {
+            if (pts3.length < 3) return baseHex;
+            const [a, b, c] = pts3;
+            const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            const nx = u[1] * v[2] - u[2] * v[1], ny = u[2] * v[0] - u[0] * v[2], nz = u[0] * v[1] - u[1] * v[0];
+            const len = Math.hypot(nx, ny, nz) || 1;
+            // Luz direccional suave desde arriba-izquierda-frente
+            const dot = Math.abs((nx * -0.35 + ny * 0.72 + nz * 0.60) / len);
+            return shadeHex(baseHex, 0.72 + 0.36 * dot);
+        };
+        const Mesh3D = ({ faces, yaw, pitch, cx, cy, scale, opacity = 0.88 }) => {
+            const items = faces.map((f, idx) => {
+                const rPts = f.pts.map(p => rot3D(p, yaw, pitch));
+                const avgZ = rPts.reduce((s, p) => s + p[2], 0) / rPts.length;
+                const svgPts = rPts.map(p => `${(cx + p[0] * scale).toFixed(1)},${(cy - p[1] * scale).toFixed(1)}`).join(' ');
+                const fill = f.flat ? f.color : faceShade(rPts, f.color);
+                return { idx, avgZ, svgPts, fill, stroke: f.stroke || NEON.ink, sw: f.sw ?? 2.4, op: f.op ?? opacity, dash: f.dash };
+            }).sort((a, b) => a.avgZ - b.avgZ);
+            return (
+                <g>
+                    {items.map(it => (
+                        <polygon key={it.idx} points={it.svgPts} fill={it.fill} fillOpacity={it.op} stroke={it.stroke} strokeWidth={it.sw} strokeLinejoin="round" strokeDasharray={it.dash} />
+                    ))}
+                </g>
+            );
+        };
+
+        const GeoBox = ({ w, h, children, label, is3D = false, cam, setCam, defCam, autoRot, setAutoRot, onReset }) => {
+            const boxRef = useRef(null);
+            const dragRef = useRef(null);
+            const [dragMode, setDragMode] = useState('rotate'); // 'rotate' | 'pan' (solo 2D)
+            const [dragging, setDragging] = useState(false);
+
+            // Rueda del mouse sin desplazar la página (zoom suave 0.6x a 3.0x)
+            useEffect(() => {
+                const el = boxRef.current; if (!el) return;
+                const onWheel = (e) => {
+                    e.preventDefault();
+                    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+                    setCam(c => ({ ...c, zoom: Math.max(0.6, Math.min(3.0, +(c.zoom * factor).toFixed(3))) }));
+                };
+                el.addEventListener('wheel', onWheel, { passive: false });
+                return () => el.removeEventListener('wheel', onWheel);
+            }, [setCam]);
+
+            const onDown = (e) => {
+                if (e.target.closest('button')) return;
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                if (autoRot) setAutoRot(false);
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDragging(true);
+                dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, start: { ...cam } };
+            };
+            const onMove = (e) => {
+                const d = dragRef.current; if (!d || d.id !== e.pointerId) return;
+                const dx = e.clientX - d.x, dy = e.clientY - d.y;
+                if (is3D) {
+                    setCam(c => ({ ...c, yaw: d.start.yaw + dx * 0.65, pitch: Math.max(-85, Math.min(90, d.start.pitch + dy * 0.55)) }));
+                } else if (dragMode === 'rotate') {
+                    setCam(c => ({ ...c, rot: d.start.rot + dx * 0.55 }));
+                } else {
+                    const rect = boxRef.current.getBoundingClientRect();
+                    const sx = w / (rect.width || w), sy = h / (rect.height || h);
+                    setCam(c => ({ ...c, panX: d.start.panX + dx * sx, panY: d.start.panY + dy * sy }));
+                }
+            };
+            const onUp = (e) => {
+                if (!dragRef.current || dragRef.current.id !== e.pointerId) return;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+                dragRef.current = null; setDragging(false);
+            };
+
+            const zoomBy = (f) => { sfx('pop'); setCam(c => ({ ...c, zoom: Math.max(0.6, Math.min(3.0, +(c.zoom * f).toFixed(3))) })); };
+            const rotBy = (deg) => { sfx('pop'); setCam(c => ({ ...c, rot: c.rot + deg })); };
+            const toTopView = () => {
+                sfx('swoosh');
+                if (autoRot) setAutoRot(false);
+                const startP = cam.pitch, startY = cam.yaw, t0 = performance.now();
+                const anim = (now) => {
+                    const k = ease(Math.min(1, (now - t0) / 550));
+                    setCam(c => ({ ...c, pitch: startP + (90 - startP) * k, yaw: startY + (0 - startY) * k }));
+                    if (k < 1) requestAnimationFrame(anim);
+                };
+                requestAnimationFrame(anim);
+            };
+            const pct = Math.round(cam.zoom * 100);
+            const tf2D = !is3D ? `translate(${w / 2 + cam.panX} ${h / 2 + cam.panY}) scale(${cam.zoom}) rotate(${cam.rot}) translate(${-w / 2} ${-h / 2})` : undefined;
+
+            return (
+                <div ref={boxRef} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}
+                    className={`viz-box geo-stage relative select-none ${dragging ? 'cursor-grabbing hud-active' : 'cursor-grab'}`} style={{ '--ar': `${w} / ${h}` }}>
+                    <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="xMidYMid meet" className="absolute inset-0 w-full h-full" role="img" aria-label={label}>
+                        <defs>
+                            <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="5" result="b" /><feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
+                            <filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2" result="b" /><feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
+                            <radialGradient id="gMag" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#ff9be0" /><stop offset="55%" stopColor="#ff3df2" /><stop offset="100%" stopColor="#ff2e93" /></radialGradient>
+                            <radialGradient id="gCyan" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#e0fbff" /><stop offset="100%" stopColor="#7de3ff" /></radialGradient>
+                            <radialGradient id="gLime" cx="40%" cy="40%" r="75%"><stop offset="0%" stopColor="#f4ffd0" /><stop offset="100%" stopColor="#c6ff00" /></radialGradient>
+                            <radialGradient id="gYel" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#fff8cc" /><stop offset="100%" stopColor="#ffd84d" /></radialGradient>
+                            <radialGradient id="gVio" cx="30%" cy="70%" r="80%"><stop offset="0%" stopColor="#efe6ff" /><stop offset="100%" stopColor="#c4a7ff" /></radialGradient>
+                            <radialGradient id="gEm" cx="50%" cy="40%" r="70%"><stop offset="0%" stopColor="#d1fae5" /><stop offset="100%" stopColor="#5eead4" /></radialGradient>
+                            <clipPath id="geoClip"><rect x="4" y="4" width={w - 8} height={h - 8} rx="20" /></clipPath>
+                        </defs>
+                        <rect x="2" y="2" width={w - 4} height={h - 4} rx="22" fill="#fbf7ff" stroke="#ede9fe" strokeWidth="3" />
+                        <g clipPath="url(#geoClip)">
+                            <g transform={tf2D}>{children}</g>
+                        </g>
+                    </svg>
+
+                    {/* Indicador de ayuda al pasar el mouse */}
+                    <div className="geo-hud absolute top-2 left-2.5 z-20 pointer-events-none hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/75 text-white text-[11px] font-extrabold backdrop-blur-md shadow">
+                        <span>🖱️ {is3D ? 'Arrastra para rotar 3D · Rueda para zoom' : (dragMode === 'rotate' ? 'Arrastra para rotar · Rueda para zoom' : 'Arrastra para mover · Rueda para zoom')}</span>
+                    </div>
+
+                    {/* Barra flotante de controles (visible en hover o pantallas táctiles) */}
+                    <div className="geo-hud absolute bottom-2 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-1 px-2 py-1 rounded-2xl bg-slate-900/82 text-white border border-white/25 backdrop-blur-md shadow-xl max-w-[96%]">
+                        <button onClick={() => zoomBy(0.85)} title="Alejar" className="hud-btn px-2 rounded-xl bg-white/15 hover:bg-white/25 font-black text-sm">−</button>
+                        <span className="text-[11px] font-black tabular-nums px-1 text-[#ffe600]">{pct}%</span>
+                        <button onClick={() => zoomBy(1.18)} title="Acercar" className="hud-btn px-2 rounded-xl bg-white/15 hover:bg-white/25 font-black text-sm">+</button>
+                        <span className="w-px h-4 bg-white/25 mx-0.5" />
+                        {is3D ? (
+                            <>
+                                <button onClick={() => { sfx('pop'); setAutoRot(a => !a); }} title="Activar o pausar rotación automática"
+                                    className={`hud-btn px-2 rounded-xl font-black text-xs transition-colors ${autoRot ? 'bg-[#ff2e93] text-white' : 'bg-white/15 hover:bg-white/25'}`}>🔄 Auto</button>
+                                <button onClick={toTopView} title="Vista Horizontal (Cenital 90°)"
+                                    className="hud-btn px-2 rounded-xl bg-[#00c8ff]/85 hover:bg-[#00c8ff] text-[#0a0322] font-black text-xs">⬇️ Vista H</button>
+                                <button onClick={onReset} title="Restablecer vista 3D"
+                                    className="hud-btn px-2 rounded-xl bg-white/15 hover:bg-white/25 font-black text-xs">↺ 3D</button>
+                            </>
+                        ) : (
+                            <>
+                                <button onClick={() => { sfx('pop'); setDragMode(m => m === 'rotate' ? 'pan' : 'rotate'); }} title="Cambiar modo de arrastre"
+                                    className="hud-btn px-2 rounded-xl bg-[#7c3aed] hover:bg-[#6d28d9] font-black text-xs">{dragMode === 'rotate' ? '🔄 Rotar' : '✋ Mover'}</button>
+                                <button onClick={() => rotBy(-15)} title="Girar -15°" className="hud-btn px-1.5 rounded-xl bg-white/15 hover:bg-white/25 font-black text-xs">↺15°</button>
+                                <button onClick={() => rotBy(15)} title="Girar +15°" className="hud-btn px-1.5 rounded-xl bg-white/15 hover:bg-white/25 font-black text-xs">↻15°</button>
+                                <button onClick={onReset} title="Restablecer vista" className="hud-btn px-2 rounded-xl bg-white/15 hover:bg-white/25 font-black text-xs">↺</button>
+                            </>
+                        )}
+                    </div>
+                </div>
+            );
+        };
         const Lbl = ({ x, y, children, color = NEON.ink, size = 18, anchor = 'middle', className = '' }) => (
             <text x={x} y={y} textAnchor={anchor} dominantBaseline="middle" fontSize={size} fill={color} stroke="#ffffff" strokeWidth={size * 0.28} strokeLinejoin="round" className={className}>{children}</text>
         );
@@ -1026,11 +1182,26 @@
         };
 
         // ---------- Contenedor común de cada escena ----------
-        const GeoScene = ({ ex, step, say, title, w = 560, h = 340, render, anim, chips, extraCtrl }) => {
+        const GeoScene = ({ ex, step, say, title, w = 560, h = 340, render, anim, chips, extraCtrl, is3D = false, init3D }) => {
             const [aux, setAux] = useState(true);
             const [open, setOpen] = useState(false);
+            const defCam = is3D ? { yaw: init3D?.yaw ?? -32, pitch: init3D?.pitch ?? 24, zoom: init3D?.zoom ?? 1 } : { rot: 0, zoom: 1, panX: 0, panY: 0 };
+            const [cam, setCam] = useState(defCam);
+            const [autoRot, setAutoRot] = useState(false);
             const [t, play, stop] = useAnim(anim ? (anim.ms || 2400) : 1000);
             useEffect(() => { stop(); }, [step]);
+            useEffect(() => {
+                if (!is3D || !autoRot) return;
+                let raf, lastT = performance.now();
+                const tick = (now) => {
+                    const dt = (now - lastT) / 1000; lastT = now;
+                    setCam(c => ({ ...c, yaw: (c.yaw + dt * 36) % 360 }));
+                    raf = requestAnimationFrame(tick);
+                };
+                raf = requestAnimationFrame(tick);
+                return () => cancelAnimationFrame(raf);
+            }, [is3D, autoRot]);
+            const resetCam = () => { sfx('pop-reverse'); setAutoRot(false); setCam(defCam); };
             const fin = step >= ex.steps.length - 1;
             const ink = INK[ex.color] || '#7c3aed';
             const e = t === null ? null : ease(t);
@@ -1040,10 +1211,12 @@
                         <SceneTitle color={ink}>{title}</SceneTitle>
                         <span className="text-[11px] sm:text-xs font-black text-slate-500">{fin ? '✨ Resuelto' : `Paso ${step + 1} de ${ex.steps.length}`}</span>
                     </div>
-                    <GeoBox w={w} h={h} label={`Figura del ejercicio ${ex.num}`}>{render({ step, aux, e, fin })}</GeoBox>
+                    <GeoBox w={w} h={h} label={`Figura del ejercicio ${ex.num}`} is3D={is3D} cam={cam} setCam={setCam} defCam={defCam} autoRot={autoRot} setAutoRot={setAutoRot} onReset={resetCam}>
+                        {render({ step, aux, e, fin, cam })}
+                    </GeoBox>
                     {extraCtrl}
                     <div className="flex flex-wrap gap-1.5 items-stretch">
-                        {chips.map((c, i) => <Stat key={i} label={c.l} color={c.c} className={c.on ? 'animate-popIn' : 'opacity-65'} value={c.on ? <span className="m-inline"><Tex tex={c.v} /></span> : '?'} />)}
+                        {chips.map((c, i) => <Stat key={i} label={c.l} color={c.c} className={c.on ? 'animate-popIn' : 'opacity-70'} value={c.on ? <span className="m-inline"><Tex tex={c.v} /></span> : '?'} />)}
                         <div className="flex flex-wrap gap-1.5 items-center">
                             <BigBtn kind="cool" small onClick={() => { sfx('pop'); setAux(a => !a); }}>📐 {aux ? 'Ocultar trazos' : 'Ver trazos'}</BigBtn>
                             {anim && <BigBtn kind="hot" small onClick={() => { sfx('swoosh'); play(); say(anim.say); }}>▶ {anim.label}</BigBtn>}
@@ -1479,28 +1652,33 @@
                 anim={{ label: 'Girar 90° antihorario', ms: 2000, say: R`El radio $PN$ gira $90^\circ$ en sentido antihorario llevando $(5;3)$ a $(-3;5)$ y ubicando **$N'(0; 10)$**.` }} />;
         };
 
-        // --- EJERCICIO 45: Pirámide hexagonal regular ---
+        // --- EJERCICIO 45: Pirámide hexagonal regular (3D interactivo real) ---
         const Scene45 = ({ ex, step, say }) => {
-            const cx = 250, cy = 248, rx = 145, ry = 46, V = [cx, 52], O = [cx, cy];
-            const B = Array.from({ length: 6 }, (_, i) => [cx + rx * Math.cos(i * 60 * DEG), cy + ry * Math.sin(i * 60 * DEG)]);
-            const render = ({ step, aux, e, fin }) => {
+            const render = ({ step, aux, e, fin, cam }) => {
+                const cx = 265, cy = 195, sc = 95 * cam.zoom;
+                const P = makeProj3D(cx, cy, sc, cam.yaw, cam.pitch);
+                const Rr = 1.15, h = 1.25;
+                const base = Array.from({ length: 6 }, (_, i) => [Rr * Math.cos(i * 60 * DEG), -0.45, Rr * Math.sin(i * 60 * DEG)]);
+                const V3 = [0, -0.45 + h, 0], O3 = [0, -0.45, 0];
+                const faces = [
+                    { pts: base, color: step >= 2 ? '#7de3ff' : '#ddd6fe', op: 0.72 },
+                    ...base.map((b, i) => ({ pts: [b, base[(i + 1) % 6], V3], color: fin ? '#ff7ce5' : '#c4b5fd', op: aux && step >= 1 ? 0.36 : 0.68 }))
+                ];
+                const V = P(V3), O = P(O3), B0 = P(base[0]), B1 = P(base[1]);
                 const pulse = e !== null && Math.sin(e * Math.PI * 3) > 0;
                 return (
                     <g>
-                        <polygon points={B.map(p => p.join(',')).join(' ')} fill={step >= 2 ? 'url(#gCyan)' : '#ede9fe'} fillOpacity={step >= 2 ? 0.65 : 0.4} stroke={NEON.vio} strokeWidth={3} />
-                        {[4, 5, 3].map(i => <Seg key={i} a={V} b={B[i]} color="#94a3b8" w={2} dash="5 5" />)}
-                        {[0, 1, 2].map(i => <Seg key={i} a={V} b={B[i]} color={NEON.ink} w={3.2} />)}
-                        {aux && step >= 1 && <polygon className="geo-in" points={`${V} ${O} ${B[0]}`} fill={NEON.yel} fillOpacity={pulse ? 0.85 : 0.48} stroke={NEON.org} strokeWidth={3} />}
+                        <Mesh3D faces={faces} yaw={cam.yaw} pitch={cam.pitch} cx={cx} cy={cy} scale={sc} />
+                        {aux && step >= 1 && <polygon points={`${V[0]},${V[1]} ${O[0]},${O[1]} ${B0[0]},${B0[1]}`} fill={NEON.yel} fillOpacity={pulse ? 0.85 : 0.45} stroke={NEON.org} strokeWidth={3} />}
                         {aux && step >= 1 && <Seg a={V} b={O} color={NEON.mag} w={4.5} />}
-                        {aux && step >= 0 && <Seg a={O} b={B[0]} color={NEON.em} w={4.5} />}
-                        {aux && step >= 1 && <Seg a={V} b={B[0]} color={NEON.cor} w={4.5} />}
-                        {aux && step >= 1 && <RightMark v={O} a0={0} a1={90} s={15} />}
-                        {aux && step >= 1 && <Lbl x={cx - 30} y={(V[1] + O[1]) / 2} color={MT} size={18}>h = 8</Lbl>}
-                        {aux && step >= 0 && <Lbl x={(O[0] + B[0][0]) / 2} y={O[1] + 20} color="#047857" size={17}>R = 15</Lbl>}
-                        {aux && step >= 1 && <SideLbl a={V} b={B[0]} off={-22} color={NEON.cor}>L = 17</SideLbl>}
-                        <Lbl x={cx - 95} y={cy + 48} color={NEON.vio} size={16}>a = 15 m</Lbl>
+                        {aux && step >= 0 && <Seg a={O} b={B0} color={NEON.em} w={4.5} />}
+                        {aux && step >= 1 && <Seg a={V} b={B0} color={NEON.cor} w={4.5} />}
+                        {aux && step >= 1 && <Lbl x={(V[0] + O[0]) / 2 - 22} y={(V[1] + O[1]) / 2} color={MT} size={17}>h = 8</Lbl>}
+                        {aux && step >= 0 && <Lbl x={(O[0] + B0[0]) / 2} y={(O[1] + B0[1]) / 2 + 18} color="#047857" size={16}>R = 15</Lbl>}
+                        {aux && step >= 1 && <SideLbl a={V} b={B0} off={-20} color={NEON.cor} size={16}>L = 17</SideLbl>}
+                        <SideLbl a={B0} b={B1} off={18} color={NEON.vio} size={15}>a = 15</SideLbl>
                         <Dot x={V[0]} y={V[1]} color={NEON.mag} /><Dot x={O[0]} y={O[1]} color={NEON.em} />
-                        {fin && <Badge x={450} y={62} size={19}>V = 900√3 m³ (E)</Badge>}
+                        {fin && <Badge x={450} y={54} size={18}>V = 900√3 m³ (E)</Badge>}
                     </g>
                 );
             };
@@ -1509,32 +1687,37 @@
                 { l: 'Altura', v: R`h = 8`, c: '#ff2e93', on: step >= 1 },
                 { l: 'Volumen', v: R`900\sqrt{3}\text{ m}^3`, c: '#059669', on: step >= 3 }
             ];
-            return <GeoScene ex={ex} step={step} say={say} title="Pirámide hexagonal regular · Pitágoras 8–15–17" render={render} chips={chips}
-                anim={{ label: 'Ver corte interno', ms: 1800, say: R`El triángulo rectángulo interno tiene hipotenusa $17$, cateto $15$ y altura **$h = 8\text{ m}$**.` }} />;
+            return <GeoScene ex={ex} step={step} say={say} is3D init3D={{ yaw: -28, pitch: 22, zoom: 1 }} title="Pirámide hexagonal regular 3D · Pitágoras 8–15–17" render={render} chips={chips}
+                anim={{ label: 'Ver corte interno', ms: 1800, say: R`Arrastra el sólido para rotarlo en 3D y ver el triángulo rectángulo interno **$8 - 15 - 17$**.` }} />;
         };
 
-        // --- EJERCICIO 46: Prisma hexagonal regular ---
+        // --- EJERCICIO 46: Prisma hexagonal regular (3D interactivo real) ---
         const Scene46 = ({ ex, step, say }) => {
-            const cx = 235, yBot = 262, yTop = 92, rx = 125, ry = 38;
-            const bot = Array.from({ length: 6 }, (_, i) => [cx + rx * Math.cos(i * 60 * DEG), yBot + ry * Math.sin(i * 60 * DEG)]);
-            const top = bot.map(p => [p[0], p[1] - (yBot - yTop)]);
-            const render = ({ step, aux, e, fin }) => {
+            const render = ({ step, aux, e, fin, cam }) => {
+                const cx = 265, cy = 175, sc = 88 * cam.zoom;
+                const P = makeProj3D(cx, cy, sc, cam.yaw, cam.pitch);
+                const Rr = 1.05, hh = 0.95;
+                const bot = Array.from({ length: 6 }, (_, i) => [Rr * Math.cos(i * 60 * DEG), -hh, Rr * Math.sin(i * 60 * DEG)]);
+                const top = bot.map(([x, , z]) => [x, hh, z]);
+                const faces = [
+                    { pts: bot, color: step >= 2 ? '#5eead4' : '#ddd6fe', op: 0.78 },
+                    { pts: top, color: '#7de3ff', op: 0.55 },
+                    ...bot.map((b, i) => ({ pts: [b, bot[(i + 1) % 6], top[(i + 1) % 6], top[i]], color: fin ? '#ff9be0' : '#c4b5fd', op: aux && step >= 1 ? 0.32 : 0.65 }))
+                ];
+                const B0 = P(bot[0]), B2 = P(bot[2]), T0 = P(top[0]), B1 = P(bot[1]);
                 const hi = e !== null && Math.sin(e * Math.PI * 3) > 0;
                 return (
                     <g>
-                        <polygon points={bot.map(p => p.join(',')).join(' ')} fill={step >= 2 ? 'url(#gEm)' : '#ede9fe'} fillOpacity={0.55} stroke={NEON.vio} strokeWidth={2.5} />
-                        <polygon points={top.map(p => p.join(',')).join(' ')} fill="url(#gCyan)" fillOpacity={0.35} stroke={NEON.vio} strokeWidth={3} />
-                        {[3, 4, 5].map(i => <Seg key={i} a={bot[i]} b={top[i]} color="#94a3b8" w={2} dash="5 5" />)}
-                        {[0, 1, 2].map(i => <Seg key={i} a={bot[i]} b={top[i]} color={NEON.ink} w={3.2} />)}
-                        {aux && step >= 1 && <polygon className="geo-in" points={`${bot[2]} ${bot[0]} ${top[0]}`} fill={NEON.yel} fillOpacity={hi ? 0.85 : 0.45} stroke={NEON.org} strokeWidth={3} />}
-                        {aux && step >= 0 && <Seg a={bot[2]} b={bot[0]} color={NEON.em} w={4.5} />}
-                        {aux && step >= 1 && <Seg a={bot[2]} b={top[0]} color={NEON.mag} w={4.5} />}
-                        {aux && step >= 1 && <Seg a={bot[0]} b={top[0]} color={NEON.cor} w={4.5} />}
-                        {aux && step >= 0 && <Lbl x={(bot[2][0] + bot[0][0]) / 2} y={yBot + 24} color="#047857" size={17}>d_b = 6 m</Lbl>}
-                        {aux && step >= 1 && <SideLbl a={bot[2]} b={top[0]} off={-18} color={MT}>D = 10 m</SideLbl>}
-                        {aux && step >= 1 && <Lbl x={bot[0][0] + 34} y={(yBot + yTop) / 2} color={NEON.cor} size={18}>h = 8 m</Lbl>}
-                        <Lbl x={cx - 125} y={yBot + 48} color={NEON.vio} size={16}>a = 2√3 m</Lbl>
-                        {fin && <Badge x={450} y={56} size={19}>V = 144√3 m³ (D)</Badge>}
+                        <Mesh3D faces={faces} yaw={cam.yaw} pitch={cam.pitch} cx={cx} cy={cy} scale={sc} />
+                        {aux && step >= 1 && <polygon points={`${B2[0]},${B2[1]} ${B0[0]},${B0[1]} ${T0[0]},${T0[1]}`} fill={NEON.yel} fillOpacity={hi ? 0.85 : 0.45} stroke={NEON.org} strokeWidth={3} />}
+                        {aux && step >= 0 && <Seg a={B2} b={B0} color={NEON.em} w={4.5} />}
+                        {aux && step >= 1 && <Seg a={B2} b={T0} color={NEON.mag} w={4.5} />}
+                        {aux && step >= 1 && <Seg a={B0} b={T0} color={NEON.cor} w={4.5} />}
+                        {aux && step >= 0 && <Lbl x={(B2[0] + B0[0]) / 2} y={(B2[1] + B0[1]) / 2 + 18} color="#047857" size={16}>d_b = 6</Lbl>}
+                        {aux && step >= 1 && <SideLbl a={B2} b={T0} off={-18} color={MT} size={16}>D = 10</SideLbl>}
+                        {aux && step >= 1 && <Lbl x={T0[0] + 24} y={(B0[1] + T0[1]) / 2} color={NEON.cor} size={17}>h = 8</Lbl>}
+                        <SideLbl a={B0} b={B1} off={18} color={NEON.vio} size={15}>a = 2√3</SideLbl>
+                        {fin && <Badge x={450} y={52} size={18}>V = 144√3 m³ (D)</Badge>}
                     </g>
                 );
             };
@@ -1543,29 +1726,36 @@
                 { l: 'Altura', v: R`h = 8`, c: '#ff6b4a', on: step >= 1 },
                 { l: 'Volumen', v: R`144\sqrt{3}\text{ m}^3`, c: '#059669', on: step >= 3 }
             ];
-            return <GeoScene ex={ex} step={step} say={say} title="Prisma hexagonal regular · triángulo 6–8–10" render={render} chips={chips}
-                anim={{ label: 'Ver plano diagonal', ms: 1800, say: R`El plano diagonal interno forma el triángulo rectángulo **$6 - 8 - 10$**.` }} />;
+            return <GeoScene ex={ex} step={step} say={say} is3D init3D={{ yaw: -30, pitch: 20, zoom: 1 }} title="Prisma hexagonal regular 3D · triángulo 6–8–10" render={render} chips={chips}
+                anim={{ label: 'Ver plano diagonal', ms: 1800, say: R`Rota el prisma en 3D para observar el plano diagonal interno con el triángulo **$6 - 8 - 10$**.` }} />;
         };
 
-        // --- EJERCICIO 47: Cono circular recto ---
+        // --- EJERCICIO 47: Cono circular recto (3D interactivo real) ---
         const Scene47 = ({ ex, step, say }) => {
-            const cx = 235, cy = 262, rx = 115, ry = 32, V = [cx, 44], O = [cx, cy], B = [cx + rx, cy];
-            const render = ({ step, aux, e, fin }) => {
+            const render = ({ step, aux, e, fin, cam }) => {
+                const cx = 265, cy = 195, sc = 92 * cam.zoom;
+                const P = makeProj3D(cx, cy, sc, cam.yaw, cam.pitch);
+                const Rr = 1.0, h = 1.55, N = 24;
+                const ring = Array.from({ length: N }, (_, i) => [Rr * Math.cos(i * 360 / N * DEG), -0.55, Rr * Math.sin(i * 360 / N * DEG)]);
+                const V3 = [0, -0.55 + h, 0], O3 = [0, -0.55, 0];
+                const faces = [
+                    { pts: ring, color: '#ffd84d', op: 0.72, sw: 2 },
+                    ...ring.map((p, i) => ({ pts: [p, ring[(i + 1) % N], V3], color: fin ? '#ff7ce5' : '#7de3ff', op: aux && step >= 2 ? 0.34 : 0.65, stroke: 'rgba(30,27,75,0.18)', sw: 1 }))
+                ];
+                const V = P(V3), O = P(O3), B = P(ring[0]);
                 const hi = e !== null && Math.sin(e * Math.PI * 3) > 0;
                 return (
                     <g>
-                        <path d={`M ${cx - rx} ${cy} L ${V[0]} ${V[1]} L ${cx + rx} ${cy} A ${rx} ${ry} 0 0 1 ${cx - rx} ${cy} Z`} fill={fin ? 'url(#gMag)' : 'url(#gCyan)'} fillOpacity={fin ? 0.35 : 0.28} stroke={NEON.ink} strokeWidth={3.5} />
-                        <ellipse cx={cx} cy={cy} rx={rx} ry={ry} fill={step >= 0 ? 'url(#gYel)' : 'none'} fillOpacity={0.55} stroke={NEON.vio} strokeWidth={3} />
-                        {aux && step >= 2 && <polygon className="geo-in" points={`${V} ${O} ${B}`} fill={NEON.yel} fillOpacity={hi ? 0.85 : 0.45} stroke={NEON.org} strokeWidth={3} />}
+                        <Mesh3D faces={faces} yaw={cam.yaw} pitch={cam.pitch} cx={cx} cy={cy} scale={sc} />
+                        {aux && step >= 2 && <polygon points={`${V[0]},${V[1]} ${O[0]},${O[1]} ${B[0]},${B[1]}`} fill={NEON.yel} fillOpacity={hi ? 0.85 : 0.45} stroke={NEON.org} strokeWidth={3} />}
                         {aux && step >= 0 && <Seg a={O} b={B} color={NEON.em} w={4.5} />}
                         {aux && step >= 1 && <Seg a={V} b={B} color={NEON.cor} w={4.5} />}
                         {aux && step >= 2 && <Seg a={V} b={O} color={NEON.mag} w={4.5} />}
-                        {aux && step >= 2 && <RightMark v={O} a0={0} a1={90} s={15} />}
-                        {aux && step >= 0 && <Lbl x={cx + rx / 2} y={cy + 20} color="#047857" size={17}>r = 12</Lbl>}
-                        {aux && step >= 1 && <SideLbl a={V} b={B} off={-22} color={NEON.cor}>g = 37</SideLbl>}
-                        {aux && step >= 2 && <Lbl x={cx - 34} y={(V[1] + cy) / 2} color={MT} size={18}>h = 35</Lbl>}
+                        {aux && step >= 0 && <Lbl x={(O[0] + B[0]) / 2} y={(O[1] + B[1]) / 2 + 18} color="#047857" size={16}>r = 12</Lbl>}
+                        {aux && step >= 1 && <SideLbl a={V} b={B} off={-20} color={NEON.cor} size={16}>g = 37</SideLbl>}
+                        {aux && step >= 2 && <Lbl x={(V[0] + O[0]) / 2 - 26} y={(V[1] + O[1]) / 2} color={MT} size={17}>h = 35</Lbl>}
                         <Dot x={V[0]} y={V[1]} color={NEON.mag} /><Dot x={O[0]} y={O[1]} color={NEON.em} />
-                        {fin && <Badge x={445} y={62} size={19}>V = 1 680π cm³ (A)</Badge>}
+                        {fin && <Badge x={445} y={54} size={18}>V = 1 680π cm³ (A)</Badge>}
                     </g>
                 );
             };
@@ -1575,35 +1765,37 @@
                 { l: 'Altura', v: R`h = 35`, c: '#ff2e93', on: step >= 2 },
                 { l: 'Volumen', v: R`1\,680\pi`, c: '#059669', on: step >= 3 }
             ];
-            return <GeoScene ex={ex} step={step} say={say} title="Cono circular recto · triángulo 12–35–37" render={render} chips={chips}
-                anim={{ label: 'Sección axial', ms: 1800, say: R`En la sección axial aparece el triángulo pitagórico **$12 - 35 - 37$**.` }} />;
+            return <GeoScene ex={ex} step={step} say={say} is3D init3D={{ yaw: -25, pitch: 20, zoom: 1 }} title="Cono circular recto 3D · triángulo 12–35–37" render={render} chips={chips}
+                anim={{ label: 'Sección axial', ms: 1800, say: R`Rota el cono libremente en 3D para explorar el triángulo pitagórico **$12 - 35 - 37$**.` }} />;
         };
 
-        // --- EJERCICIO 48: Cilindro inscrito en un cubo ---
+        // --- EJERCICIO 48: Cilindro inscrito en un cubo (3D interactivo real) ---
         const Scene48 = ({ ex, step, say }) => {
-            const x0 = 140, y0 = 105, s = 170, dx = 68, dy = -48;
-            const F = [[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s]];
-            const B = F.map(p => [p[0] + dx, p[1] + dy]);
-            const cx = x0 + s / 2 + dx / 2, yTop = y0 + dy / 2, yBot = y0 + s + dy / 2, rx = s / 2, ry = 26;
-            const render = ({ step, aux, e, fin }) => {
-                const op = e === null ? 0.25 : 0.25 * (1 - 0.85 * e);
+            const render = ({ step, aux, e, fin, cam }) => {
+                const cx = 265, cy = 175, sc = 86 * cam.zoom;
+                const P = makeProj3D(cx, cy, sc, cam.yaw, cam.pitch);
+                const s = 0.95, N = 20;
+                const cTop = Array.from({ length: N }, (_, i) => [s * Math.cos(i * 360 / N * DEG), s, s * Math.sin(i * 360 / N * DEG)]);
+                const cBot = cTop.map(([x, , z]) => [x, -s, z]);
+                const cylFaces = [
+                    { pts: cBot, color: '#7de3ff', op: 0.65, stroke: NEON.mag, sw: 1.5 },
+                    { pts: cTop, color: '#7de3ff', op: 0.72, stroke: NEON.mag, sw: 1.8 },
+                    ...cBot.map((p, i) => ({ pts: [p, cBot[(i + 1) % N], cTop[(i + 1) % N], cTop[i]], color: fin ? '#ff7ce5' : '#00c8ff', op: 0.58, stroke: 'rgba(163,18,95,0.2)', sw: 1 }))
+                ];
+                const V = [[-s,-s,-s],[s,-s,-s],[s,s,-s],[-s,s,-s],[-s,-s,s],[s,-s,s],[s,s,s],[-s,s,s]];
+                const op = e === null ? 0.22 : 0.22 * (1 - 0.85 * e);
+                const cubeFaces = [
+                    [0,1,2,3],[4,5,6,7],[0,1,5,4],[2,3,7,6],[1,2,6,5],[0,3,7,4]
+                ].map(ids => ({ pts: ids.map(i => V[i]), color: '#c4b5fd', op, stroke: NEON.vio, sw: 2.2 }));
+                const D0 = P(V[4]), D1 = P(V[2]), Ctop = P([0, s, 0]), Rpt = P([s, s, 0]);
                 return (
                     <g>
-                        {/* Cilindro inscrito */}
-                        <path d={`M ${cx - rx} ${yTop} L ${cx - rx} ${yBot} A ${rx} ${ry} 0 0 0 ${cx + rx} ${yBot} L ${cx + rx} ${yTop} Z`} fill={fin ? 'url(#gMag)' : 'url(#gCyan)'} fillOpacity={0.55} stroke={NEON.mag} strokeWidth={3} />
-                        <ellipse cx={cx} cy={yTop} rx={rx} ry={ry} fill="url(#gCyan)" fillOpacity={0.6} stroke={NEON.mag} strokeWidth={3} />
-                        <ellipse cx={cx} cy={yBot} rx={rx} ry={ry} fill="none" stroke={NEON.mag} strokeWidth={2.5} strokeDasharray="5 5" />
-                        {/* Cubo envolvente */}
-                        <polygon points={F.map(p => p.join(',')).join(' ')} fill="#c4b5fd" fillOpacity={op} stroke={NEON.vio} strokeWidth={3} />
-                        <polygon points={`${F[0]} ${B[0]} ${B[1]} ${F[1]}`} fill="#ddd6fe" fillOpacity={op} stroke={NEON.vio} strokeWidth={3} />
-                        <polygon points={`${F[1]} ${B[1]} ${B[2]} ${F[2]}`} fill="#a78bfa" fillOpacity={op} stroke={NEON.vio} strokeWidth={3} />
-                        <Seg a={B[0]} b={B[3]} color="#94a3b8" w={2} dash="5 5" /><Seg a={B[3]} b={B[2]} color="#94a3b8" w={2} dash="5 5" /><Seg a={F[3]} b={B[3]} color="#94a3b8" w={2} dash="5 5" />
-                        {aux && step >= 0 && <Seg a={F[3]} b={B[1]} color={NEON.org} w={4.5} />}
-                        {aux && step >= 0 && <SideLbl a={F[3]} b={B[1]} off={-18} color="#c2410c">D = 12 cm</SideLbl>}
-                        {aux && step >= 1 && <Lbl x={x0 - 36} y={y0 + s / 2} color={NEON.vio} size={17}>a = 4√3</Lbl>}
-                        {aux && step >= 1 && <Seg a={[cx, yTop]} b={[cx + rx, yTop]} color={NEON.em} w={4} />}
-                        {aux && step >= 1 && <Lbl x={cx + rx / 2} y={yTop - 16} color="#047857" size={16}>r = 2√3</Lbl>}
-                        {fin && <Badge x={455} y={50} size={18}>V = 48√3π (D)</Badge>}
+                        <Mesh3D faces={[...cylFaces, ...cubeFaces]} yaw={cam.yaw} pitch={cam.pitch} cx={cx} cy={cy} scale={sc} />
+                        {aux && step >= 0 && <Seg a={D0} b={D1} color={NEON.org} w={4.5} />}
+                        {aux && step >= 0 && <SideLbl a={D0} b={D1} off={-18} color="#c2410c" size={16}>D = 12 cm</SideLbl>}
+                        {aux && step >= 1 && <Seg a={Ctop} b={Rpt} color={NEON.em} w={4.5} />}
+                        {aux && step >= 1 && <Lbl x={(Ctop[0] + Rpt[0]) / 2} y={(Ctop[1] + Rpt[1]) / 2 - 14} color="#047857" size={15}>r = 2√3</Lbl>}
+                        {fin && <Badge x={450} y={50} size={18}>V = 48√3π (D)</Badge>}
                     </g>
                 );
             };
@@ -1612,32 +1804,31 @@
                 { l: 'Radio cil.', v: R`r = 2\sqrt{3}`, c: '#10b981', on: step >= 1 },
                 { l: 'Volumen', v: R`48\sqrt{3}\pi`, c: '#059669', on: step >= 3 }
             ];
-            return <GeoScene ex={ex} step={step} say={say} title="Cilindro inscrito en un hexaedro regular (cubo)" render={render} chips={chips}
-                anim={{ label: 'Transparentar cubo', ms: 2000, say: R`Al transparentar el cubo se aprecia que el cilindro tiene $h = a = 4\sqrt{3}$ y $r = 2\sqrt{3}$.` }} />;
+            return <GeoScene ex={ex} step={step} say={say} is3D init3D={{ yaw: -34, pitch: 24, zoom: 1 }} title="Cilindro inscrito en cubo 3D · rotación orbital" render={render} chips={chips}
+                anim={{ label: 'Transparentar cubo', ms: 2000, say: R`Rota el cubo en 3D o pulsa **«⬇️ Vista H»** para comprobar que el círculo es tangente a las 4 caras laterales.` }} />;
         };
 
-        // --- EJERCICIO 49: Octaedro regular -> Vista horizontal ---
+        // --- EJERCICIO 49: Octaedro regular -> Vista horizontal (3D real) ---
         const Scene49 = ({ ex, step, say }) => {
-            const cx = 280, cy = 168, Rr = 108;
-            const render = ({ step, aux, e, fin }) => {
-                // Interpola inclinación 3D (pitch = 28°) hasta vista superior pura (pitch = 90°)
-                const u = e === null ? (fin ? 1 : 0) : e;
-                const pitch = (28 + 62 * u) * DEG;
-                const proj = (x, y, z) => [cx + x, cy - y * Math.cos(pitch) + z * Math.sin(pitch)];
-                const T = proj(0, Rr, 0), Bo = proj(0, -Rr, 0);
-                const E0 = proj(Rr, 0, 0), E1 = proj(0, 0, Rr), E2 = proj(-Rr, 0, 0), E3 = proj(0, 0, -Rr);
-                const eq = [E0, E1, E2, E3];
+            const render = ({ step, aux, e, fin, cam }) => {
+                const cx = 275, cy = 172, sc = 105 * cam.zoom;
+                const effPitch = e === null ? cam.pitch : cam.pitch + (90 - cam.pitch) * e;
+                const P = makeProj3D(cx, cy, sc, cam.yaw, effPitch);
+                const T3 = [0, 1.15, 0], B3 = [0, -1.15, 0];
+                const E3 = [[1.15, 0, 0], [0, 0, 1.15], [-1.15, 0, 0], [0, 0, -1.15]];
+                const faces = [
+                    ...E3.map((p, i) => ({ pts: [p, E3[(i + 1) % 4], T3], color: effPitch > 75 ? '#ff7ce5' : '#7de3ff', op: 0.72, stroke: NEON.ink, sw: 2.5 })),
+                    ...E3.map((p, i) => ({ pts: [p, E3[(i + 1) % 4], B3], color: '#c4b5fd', op: 0.55, stroke: NEON.vio, sw: 2 }))
+                ];
+                const T = P(T3), Bo = P(B3);
+                const isTop = effPitch > 80;
                 return (
                     <g>
-                        {aux && u < 0.85 && <polygon points={`${cx - 170},${cy + 115} ${cx + 120},${cy + 115} ${cx + 185},${cy + 65} ${cx - 105},${cy + 65}`} fill="#e0f2fe" stroke="#0284c7" strokeWidth={2} opacity={1 - u} />}
-                        {aux && u < 0.85 && <Lbl x={cx + 145} y={cy + 95} color="#0284c7" size={16}>Plano H</Lbl>}
-                        <polygon points={eq.map(p => p.join(',')).join(' ')} fill={u > 0.7 ? 'url(#gMag)' : 'url(#gCyan)'} fillOpacity={0.55} stroke={NEON.mag} strokeWidth={4} strokeLinejoin="round" />
-                        {eq.map((p, i) => <Seg key={'t' + i} a={T} b={p} color={NEON.ink} w={3} />)}
-                        {u < 0.9 && eq.map((p, i) => <Seg key={'b' + i} a={Bo} b={p} color="#94a3b8" w={2} dash="5 5" />)}
+                        <Mesh3D faces={faces} yaw={cam.yaw} pitch={effPitch} cx={cx} cy={cy} scale={sc} />
                         {aux && <Seg a={T} b={Bo} color={NEON.org} w={4} />}
                         <Dot x={T[0]} y={T[1]} color={NEON.org} r={6} />
-                        {u > 0.85 && <Badge x={445} y={48} size={18}>Región cuadrada (B)</Badge>}
-                        <Lbl x={115} y={32} color={NEON.vio} size={17}>{u > 0.85 ? 'Vista horizontal (90°)' : 'Perspectiva 3D'}</Lbl>
+                        {isTop && <Badge x={445} y={48} size={18}>Región cuadrada (B)</Badge>}
+                        <Lbl x={125} y={32} color={NEON.vio} size={16}>{isTop ? 'Vista horizontal (90°)' : `3D · pitch ${Math.round(effPitch)}°`}</Lbl>
                     </g>
                 );
             };
@@ -1646,82 +1837,61 @@
                 { l: 'Ecuador', v: R`\text{Cuadrado}`, c: '#ff2e93', on: step >= 1 },
                 { l: 'Vista H', v: R`\text{Región cuadrada}`, c: '#059669', on: step >= 3 }
             ];
-            return <GeoScene ex={ex} step={step} say={say} title="Octaedro regular · proyección ortogonal desde arriba" render={render} chips={chips}
-                anim={{ label: 'Proyectar vista superior', ms: 2200, say: R`Mira cómo al girar la cámara exactamente arriba ($90^\circ$), el octaedro se ve como una **región cuadrada** con sus diagonales.` }} />;
+            return <GeoScene ex={ex} step={step} say={say} is3D init3D={{ yaw: -25, pitch: 26, zoom: 1 }} title="Octaedro regular 3D · arrastra o pulsa «Vista H»" render={render} chips={chips}
+                anim={{ label: 'Proyectar vista superior', ms: 2000, say: R`También puedes arrastrar el octaedro con el mouse hasta mirarlo desde arriba (**⬇️ Vista H**): ¡siempre es un cuadrado!` }} />;
         };
 
-        // --- EJERCICIO 50: Vista horizontal del sólido mostrado ---
+        // --- EJERCICIO 50: Vista horizontal del sólido mostrado (3D real) ---
         const Scene50 = ({ ex, step, say }) => {
-            const [model, setModel] = useState(0); // 0: Cubo con chaflán (PDF), 1: Bloque en L, 2: Canal en U
+            const [model, setModel] = useState(0); // 0: Cubo con chaflán (Ficha), 1: Bloque en L, 2: Canal en U
             const models = ['Cubo con chaflán (Ficha)', 'Bloque en L', 'Canal en U'];
-            const render = ({ step, aux, e, fin }) => {
-                const topView = e === null ? fin : e > 0.5;
-                const s = 140, x0 = 210, y0 = 100;
+            const render = ({ step, aux, e, fin, cam }) => {
+                const cx = 275, cy = 172, sc = 96 * cam.zoom;
+                const effPitch = e === null ? cam.pitch : cam.pitch + (90 - cam.pitch) * e;
+                const effYaw = e === null ? cam.yaw : cam.yaw * (1 - e);
+                const isTop = effPitch > 82;
+                let faces = [];
+                if (model === 0) {
+                    // Cubo [-1,1]^3 con esquina frontal-derecha recortada en rampa (modelo de la ficha)
+                    const v = {
+                        a:[-1,-1,1], b:[1,-1,1], c:[1,-0.1,1], d:[0.1,1,1], e:[-1,1,1],
+                        f:[-1,-1,-1], g:[1,-1,-1], h:[1,1,-1], i:[-1,1,-1],
+                        j:[0.1,1,0.1], k:[1,1,0.1], l:[1,-0.1,0.1]
+                    };
+                    faces = [
+                        { pts: [v.a, v.b, v.c, v.d, v.e], color: '#7de3ff', op: 0.92 },
+                        { pts: [v.e, v.d, v.j, v.k, v.h, v.i], color: '#e9d5ff', op: 0.95 },
+                        { pts: [v.d, v.c, v.l, v.j], color: '#fde68a', op: 0.96 },
+                        { pts: [v.j, v.k, v.l], color: '#fbcfe8', op: 0.95 },
+                        { pts: [v.b, v.g, v.h, v.k, v.l, v.c], color: '#c7d2fe', op: 0.92 },
+                        { pts: [v.a, v.e, v.i, v.f], color: '#bae6fd', op: 0.9 },
+                        { pts: [v.f, v.g, v.h, v.i], color: '#ddd6fe', op: 0.9 },
+                        { pts: [v.a, v.b, v.g, v.f], color: '#cbd5e1', op: 0.9 }
+                    ];
+                } else if (model === 1) {
+                    const box = (x0,x1,y0,y1,z0,z1,colTop) => [
+                        { pts:[[x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]], color: colTop, op: 0.95 },
+                        { pts:[[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]], color: '#7de3ff', op: 0.92 },
+                        { pts:[[x1,y0,z0],[x1,y0,z1],[x1,y1,z1],[x1,y1,z0]], color: '#c7d2fe', op: 0.92 },
+                        { pts:[[x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0]], color: '#bae6fd', op: 0.9 },
+                        { pts:[[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0]], color: '#ddd6fe', op: 0.9 }
+                    ];
+                    faces = [...box(-1, 0, -1, 1, -1, 1, '#e9d5ff'), ...box(0, 1, -1, 0.05, -1, 1, '#fde68a')];
+                } else {
+                    const box = (x0,x1,y0,y1,z0,z1,colTop) => [
+                        { pts:[[x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]], color: colTop, op: 0.95 },
+                        { pts:[[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]], color: '#7de3ff', op: 0.92 },
+                        { pts:[[x1,y0,z0],[x1,y0,z1],[x1,y1,z1],[x1,y1,z0]], color: '#c7d2fe', op: 0.92 },
+                        { pts:[[x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0]], color: '#bae6fd', op: 0.9 },
+                        { pts:[[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0]], color: '#ddd6fe', op: 0.9 }
+                    ];
+                    faces = [...box(-1, -0.35, -1, 1, -1, 1, '#e9d5ff'), ...box(-0.35, 0.35, -1, 0, -1, 1, '#fde68a'), ...box(0.35, 1, -1, 1, -1, 1, '#e9d5ff')];
+                }
                 return (
                     <g>
-                        {!topView ? (
-                            <g className="geo-in">
-                                <Lbl x={125} y={32} color={NEON.vio} size={17}>Sólido en 3D</Lbl>
-                                {model === 0 && (
-                                    <g transform="translate(155, 58)">
-                                        {/* Sólido exacto de la página 6 del PDF: cubo con esquina recortada en rampa */}
-                                        <polygon points="10,75 95,75 170,150 170,225 10,225" fill="#d8f5ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="10,75 80,15 240,15 205,45 130,45 95,75" fill="#e9d5ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="95,75 130,45 205,120 170,150" fill="#fde68a" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="130,45 205,45 205,120" fill="#fbcfe8" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="170,150 205,120 205,45 240,15 240,165 170,225" fill="#e0e7ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        {aux && <Lbl x={150} y={98} color="#b45309" size={14}>rampa</Lbl>}
-                                    </g>
-                                )}
-                                {model === 1 && (
-                                    <g transform="translate(160, 62)">
-                                        <polygon points="20,60 110,60 110,130 200,130 200,210 20,210" fill="#d8f5ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="20,60 75,15 165,15 110,60" fill="#e9d5ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="110,130 165,85 255,85 200,130" fill="#fde68a" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="110,60 165,15 165,85 110,130" fill="#fbcfe8" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="200,130 255,85 255,165 200,210" fill="#e0e7ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                    </g>
-                                )}
-                                {model === 2 && (
-                                    <g transform="translate(155, 62)">
-                                        <polygon points="15,65 75,65 75,135 155,135 155,65 215,65 215,205 15,205" fill="#d8f5ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="15,65 70,20 130,20 75,65" fill="#e9d5ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="155,65 210,20 270,20 215,65" fill="#e9d5ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="75,135 130,90 210,90 155,135" fill="#fde68a" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                        <polygon points="215,65 270,20 270,160 215,205" fill="#e0e7ff" stroke={NEON.ink} strokeWidth={3.5} strokeLinejoin="round" />
-                                    </g>
-                                )}
-                            </g>
-                        ) : (
-                            <g className="geo-in">
-                                <Lbl x={155} y={32} color={NEON.em} size={18}>Vista horizontal (Planta 2D)</Lbl>
-                                {model === 0 && (
-                                    <g>
-                                        <rect x={x0} y={y0} width={s} height={s} fill="#e9d5ff" stroke={NEON.ink} strokeWidth={4} />
-                                        <polygon points={`${x0 + s * 0.5},${y0 + s * 0.3} ${x0 + s},${y0 + s * 0.3} ${x0 + s},${y0 + s} ${x0 + s * 0.5},${y0 + s}`} fill="#fde68a" stroke={NEON.ink} strokeWidth={3.5} />
-                                        <Seg a={[x0 + s * 0.5, y0 + s * 0.3]} b={[x0 + s, y0 + s]} color={NEON.ink} w={3.5} />
-                                        {aux && <Lbl x={x0 + s * 0.25} y={y0 + s * 0.5} color={NEON.vio} size={15}>Plano sup.</Lbl>}
-                                        {aux && <Lbl x={x0 + s * 0.72} y={y0 + s * 0.78} color="#b45309" size={14}>Rampa</Lbl>}
-                                    </g>
-                                )}
-                                {model === 1 && (
-                                    <g>
-                                        <rect x={x0} y={y0} width={s} height={s} fill="#e9d5ff" stroke={NEON.ink} strokeWidth={4} />
-                                        <rect x={x0 + s / 2} y={y0} width={s / 2} height={s} fill="#fde68a" stroke={NEON.ink} strokeWidth={3.5} />
-                                        {aux && <Lbl x={x0 + s * 0.25} y={y0 + s * 0.5} size={15}>Nivel alto</Lbl>}
-                                        {aux && <Lbl x={x0 + s * 0.75} y={y0 + s * 0.5} size={15}>Escalón</Lbl>}
-                                    </g>
-                                )}
-                                {model === 2 && (
-                                    <g>
-                                        <rect x={x0} y={y0} width={s} height={s} fill="#e9d5ff" stroke={NEON.ink} strokeWidth={4} />
-                                        <rect x={x0 + s * 0.3} y={y0} width={s * 0.4} height={s} fill="#fde68a" stroke={NEON.ink} strokeWidth={3.5} />
-                                        {aux && <Lbl x={x0 + s * 0.5} y={y0 + s * 0.5} size={15}>Canal</Lbl>}
-                                    </g>
-                                )}
-                                <Badge x={455} y={55} color={NEON.em} size={17}>Proyección en H</Badge>
-                            </g>
-                        )}
+                        <Mesh3D faces={faces} yaw={effYaw} pitch={effPitch} cx={cx} cy={cy} scale={sc} />
+                        <Lbl x={135} y={32} color={isTop ? NEON.em : NEON.vio} size={16}>{isTop ? 'Vista horizontal (Planta 2D)' : `Sólido 3D · arrastra para girar`}</Lbl>
+                        {isTop && <Badge x={455} y={52} color={NEON.em} size={17}>Proyección en H</Badge>}
                     </g>
                 );
             };
@@ -1738,8 +1908,8 @@
                     ))}
                 </div>
             );
-            return <GeoScene ex={ex} step={step} say={say} title="Proyección ortogonal · vista horizontal (desde arriba)" render={render} chips={chips} extraCtrl={extraCtrl}
-                anim={{ label: 'Pasar a vista superior', ms: 1800, say: R`Miramos el sólido exactamente desde arriba: cada plano horizontal o rampa se proyecta sobre el **plano $H$**.` }} />;
+            return <GeoScene ex={ex} step={step} say={say} is3D init3D={{ yaw: -32, pitch: 26, zoom: 0.95 }} title="Proyección ortogonal 3D · arrastra o pulsa «Vista H»" render={render} chips={chips} extraCtrl={extraCtrl}
+                anim={{ label: 'Pasar a vista superior', ms: 1800, say: R`Arrastra el sólido con el mouse o pulsa **«⬇️ Vista H»** para verlo exactamente desde arriba.` }} />;
         };
 
         const SCENES = {
